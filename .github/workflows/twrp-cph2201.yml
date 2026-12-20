@@ -1,0 +1,275 @@
+name: Build TWRP (OPPO CPH2201)
+
+# One-click build for https://github.com/miyoubi/twrp_oppo_cph2201
+# Every input has a default, so "Run workflow" works without typing anything.
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_url:
+        description: Manifest URL
+        type: string
+        default: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git
+      manifest_branch:
+        description: Manifest branch
+        type: string
+        default: twrp-12.1
+      device_tree_url:
+        description: Device tree URL
+        type: string
+        default: https://github.com/miyoubi/twrp_oppo_cph2201
+      device_tree_branch:
+        description: Device tree branch
+        type: string
+        default: main
+      device_path:
+        description: Where the tree goes (the LAST folder must equal PRODUCT_DEVICE, case-sensitive)
+        type: string
+        default: device/oplus/CPH2201
+      device_name:
+        description: PRODUCT_DEVICE (also the out/target/product/<name> folder)
+        type: string
+        default: CPH2201
+      lunch_combo:
+        description: Lunch combo
+        type: string
+        default: twrp_cph2201-eng
+      build_target:
+        description: Image to build
+        type: choice
+        default: recovery
+        options: [recovery, boot, vendorboot]
+      panel_variant:
+        description: Display panel variant (boe adds the notch offsets)
+        type: choice
+        default: samsung
+        options: [samsung, boe]
+      use_ccache:
+        description: Enable persistent ccache
+        type: boolean
+        default: true
+      publish_release:
+        description: Also publish the images as a GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      SRC: /home/runner/src
+      MANIFEST_URL: ${{ inputs.manifest_url }}
+      MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+      DT_URL: ${{ inputs.device_tree_url }}
+      DT_BRANCH: ${{ inputs.device_tree_branch }}
+      DEVICE_PATH: ${{ inputs.device_path }}
+      DEVICE_NAME: ${{ inputs.device_name }}
+      LUNCH_COMBO: ${{ inputs.lunch_combo }}
+      BUILD_TARGET: ${{ inputs.build_target }}
+      TW_PANEL_VARIANT: ${{ inputs.panel_variant }}
+
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$DEVICE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]  || { echo "::error::Bad device_name"; exit 1; }
+          [[ "$DEVICE_PATH" =~ ^device/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+            || { echo "::error::device_path must look like device/<vendor>/<name>"; exit 1; }
+          [ "$(basename "$DEVICE_PATH")" = "$DEVICE_NAME" ] \
+            || { echo "::error::Last folder of device_path ($(basename "$DEVICE_PATH")) must equal device_name ($DEVICE_NAME). AOSP only finds BoardConfig.mk in a folder named exactly TARGET_DEVICE."; exit 1; }
+          [[ "$LUNCH_COMBO" =~ ^[A-Za-z0-9_-]+$ ]]  || { echo "::error::Bad lunch_combo"; exit 1; }
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/chromium /usr/local/share/powershell \
+            /usr/local/.ghcup /usr/share/swift /usr/local/julia* /usr/share/miniconda \
+            /opt/microsoft /opt/az /usr/lib/google-cloud-sdk /usr/lib/firefox
+          sudo docker system prune -af 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Swap space (12 GB)
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/build_swapfile
+          sudo chmod 600 /mnt/build_swapfile
+          sudo mkswap /mnt/build_swapfile
+          sudo swapon /mnt/build_swapfile
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git git-lfs gnupg gperf \
+            imagemagick lib32ncurses5-dev lib32z1-dev liblz4-tool libncurses5 \
+            libncurses5-dev libssl-dev libxml2 libxml2-utils lzop pngcrush \
+            python-is-python3 python3 rsync schedtool squashfs-tools xsltproc \
+            zip zlib1g-dev
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          sudo ln -sf "$HOME/bin/repo" /usr/local/bin/repo
+          git config --global user.name  "github-actions"
+          git config --global user.email "actions@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install
+
+      - name: Install OpenJDK 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "11"
+
+      - name: Sync TWRP manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$SRC"
+          cd "$SRC"
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH"
+          for attempt in 1 2 3; do
+            if repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && { echo "::error::repo sync failed after 3 attempts"; exit 1; }
+            echo "repo sync failed (attempt $attempt), retrying..."
+            sleep 10
+          done
+          df -h /
+
+      - name: Clone device tree
+        run: |
+          set -euo pipefail
+          DEST="$SRC/$DEVICE_PATH"
+          mkdir -p "$(dirname "$DEST")"
+          rm -rf "$DEST"
+          git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$DEST"
+          cd "$DEST"
+          test -f BoardConfig.mk || { echo "::error::BoardConfig.mk not found"; exit 1; }
+          test -f AndroidProducts.mk || { echo "::error::AndroidProducts.mk not found"; exit 1; }
+
+          # The tree hardcodes DEVICE_PATH (for the kernel/dtb/dtbo prebuilts and the
+          # recovery.fstab). Point it at where the tree actually lives in this build.
+          echo "Before: $(grep -m1 '^DEVICE_PATH' BoardConfig.mk)"
+          sed -i -E "s|^DEVICE_PATH[[:space:]]*:?=.*|DEVICE_PATH := $DEVICE_PATH|" BoardConfig.mk
+          echo "After:  $(grep -m1 '^DEVICE_PATH' BoardConfig.mk)"
+
+          # Sanity checks: PRODUCT_DEVICE must equal the folder name, prebuilts must exist.
+          PD="$(grep -hE '^[[:space:]]*PRODUCT_DEVICE[[:space:]]*[:?]?=' ./*.mk | head -n1 \
+                | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]#].*$//')"
+          echo "PRODUCT_DEVICE in tree: ${PD:-<none>}"
+          [ "$PD" = "$DEVICE_NAME" ] \
+            || { echo "::error::PRODUCT_DEVICE ($PD) != device_name ($DEVICE_NAME)"; exit 1; }
+          for f in prebuilt/kernel prebuilt/dtb.img prebuilt/dtbo.img recovery/root/system/etc/recovery.fstab; do
+            test -s "$f" || { echo "::error::Missing or empty $f"; exit 1; }
+          done
+          ls -lh prebuilt
+
+      - name: Restore ccache
+        if: inputs.use_ccache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SRC }}/out/ccache
+          key: ccache-twrp-${{ inputs.manifest_branch }}-${{ inputs.device_name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-twrp-${{ inputs.manifest_branch }}-${{ inputs.device_name }}-
+            ccache-twrp-${{ inputs.manifest_branch }}-
+
+      - name: Build
+        shell: bash {0}
+        run: |
+          set -o pipefail
+          cd "$SRC" || exit 1
+          export LC_ALL=C
+          export GOGC=40
+          export GOMEMLIMIT=11GiB
+          export ALLOW_MISSING_DEPENDENCIES=true
+
+          if [ "${{ inputs.use_ccache }}" = "true" ]; then
+            export CCACHE_DIR="$SRC/out/ccache"
+            mkdir -p "$CCACHE_DIR"
+            export USE_CCACHE=1
+            export CCACHE_EXEC=/usr/bin/ccache
+            export CCACHE_COMPRESS=1
+            export CCACHE_NOHASH_DIR=1
+            export CCACHE_BASEDIR="$(readlink -f "$SRC")"
+            ccache -M 3G
+            ccache -z
+          fi
+
+          source build/envsetup.sh || { echo "::error::envsetup.sh failed"; exit 1; }
+          echo "TW_PANEL_VARIANT=$TW_PANEL_VARIANT"
+
+          lunch "$LUNCH_COMBO" || { echo "::error::lunch $LUNCH_COMBO failed"; exit 1; }
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT  TARGET_DEVICE=$TARGET_DEVICE"
+
+          if ! type mka >/dev/null 2>&1; then
+            mka() { m -j"$(nproc --all)" "$@"; }
+          fi
+          mka "${BUILD_TARGET}image" -j"$(nproc --all)"
+          STATUS=$?
+          [ "${{ inputs.use_ccache }}" = "true" ] && ccache -s || true
+          exit "$STATUS"
+
+      - name: Save ccache
+        if: always() && inputs.use_ccache
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SRC }}/out/ccache
+          key: ccache-twrp-${{ inputs.manifest_branch }}-${{ inputs.device_name }}-${{ github.run_id }}
+
+      - name: Collect images
+        run: |
+          set -euo pipefail
+          OUT="$SRC/out/target/product/$DEVICE_NAME"
+          mkdir -p "$HOME/artifacts"
+          find "$OUT" -maxdepth 1 -type f \
+            \( -name 'recovery.img' -o -name 'boot.img' -o -name 'vendor_boot.img' -o -iname '*.zip' \) \
+            -exec cp -v {} "$HOME/artifacts/" \;
+          cd "$HOME/artifacts"
+          ls -1 | grep -q . || { echo "::error::No images found in $OUT"; exit 1; }
+          sha256sum -- * | tee SHA256SUMS
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-${{ inputs.device_name }}-${{ inputs.build_target }}-${{ github.run_number }}
+          path: /home/runner/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: /home/runner/artifacts/*
+          name: TWRP ${{ inputs.device_name }} (${{ inputs.manifest_branch }}) #${{ github.run_number }}
+          tag_name: twrp-${{ inputs.device_name }}-${{ github.run_id }}
+          body: |
+            Manifest: ${{ inputs.manifest_branch }}
+            Device tree: ${{ inputs.device_tree_url }} (${{ inputs.device_tree_branch }})
+            Target: ${{ inputs.build_target }}.img
+            Panel variant: ${{ inputs.panel_variant }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            /home/runner/src/out/error.log
+            /home/runner/src/out/verbose.log.gz
+            /home/runner/src/out/soong.log
+          if-no-files-found: ignore
