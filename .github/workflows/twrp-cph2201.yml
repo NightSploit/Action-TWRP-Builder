@@ -44,6 +44,10 @@ on:
         type: choice
         default: samsung
         options: [samsung, boe]
+      max_shipping_api:
+        description: Cap PRODUCT_SHIPPING_API_LEVEL at this value (twrp-12.1 allows max 32, empty = don't patch)
+        type: string
+        default: "32"
       use_ccache:
         description: Enable persistent ccache
         type: boolean
@@ -73,6 +77,7 @@ jobs:
       LUNCH_COMBO: ${{ inputs.lunch_combo }}
       BUILD_TARGET: ${{ inputs.build_target }}
       TW_PANEL_VARIANT: ${{ inputs.panel_variant }}
+      MAX_SHIPPING_API: ${{ inputs.max_shipping_api }}
 
     steps:
       - name: Validate inputs
@@ -161,6 +166,17 @@ jobs:
           echo "Before: $(grep -m1 '^DEVICE_PATH' BoardConfig.mk)"
           sed -i -E "s|^DEVICE_PATH[[:space:]]*:?=.*|DEVICE_PATH := $DEVICE_PATH|" BoardConfig.mk
           echo "After:  $(grep -m1 '^DEVICE_PATH' BoardConfig.mk)"
+
+          # twrp-12.1 is Android 12L (BOARD_SYSTEMSDK_VERSIONS = 32), and the build
+          # rejects PRODUCT_SHIPPING_API_LEVEL above that. Cap it at 32.
+          if [ -n "${MAX_SHIPPING_API:-}" ]; then
+            CUR="$(grep -hE '^[[:space:]]*PRODUCT_SHIPPING_API_LEVEL[[:space:]]*[:?]?=' device.mk | head -n1 | grep -oE '[0-9]+' || true)"
+            echo "PRODUCT_SHIPPING_API_LEVEL in tree: ${CUR:-<none>} (max allowed: $MAX_SHIPPING_API)"
+            if [ -n "$CUR" ] && [ "$CUR" -gt "$MAX_SHIPPING_API" ]; then
+              sed -i -E "s|^([[:space:]]*PRODUCT_SHIPPING_API_LEVEL[[:space:]]*[:?]?=).*|\\1 $MAX_SHIPPING_API|" device.mk
+              echo "Patched: $(grep -m1 '^PRODUCT_SHIPPING_API_LEVEL' device.mk)"
+            fi
+          fi
 
           # Sanity checks: PRODUCT_DEVICE must equal the folder name, prebuilts must exist.
           PD="$(grep -hE '^[[:space:]]*PRODUCT_DEVICE[[:space:]]*[:?]?=' ./*.mk | head -n1 \
